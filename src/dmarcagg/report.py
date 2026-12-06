@@ -52,7 +52,6 @@ UTC_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 MAX_REPORT = 16384
 MAX_RECORDS = 16
 MAX_WINDOW = 604800
-MAX_TOTAL = 1000000
 
 
 def _text(value, limit):
@@ -66,9 +65,7 @@ def _text(value, limit):
 
 
 def _hex(value, limit):
-    text = _text(value, limit).lower()
-    if text.startswith("0x"):
-        text = text[2:]
+    text = _text(value, limit)
     if len(text) % 2 or not HEX_PATTERN.fullmatch(text):
         raise ValueError(ERROR)
     return text
@@ -120,9 +117,11 @@ def parse_report(text):
     body = _text(text, MAX_REPORT)
     meta = None
     records = []
-    for chunk in body.split(";"):
+    for index, chunk in enumerate(body.split(";")):
         head, sep, rest = chunk.partition("|")
         if not sep or head not in ("report", "record"):
+            raise ValueError(ERROR)
+        if index == 0 and head != "report":
             raise ValueError(ERROR)
         fields = {}
         for part in rest.split("|"):
@@ -155,9 +154,9 @@ def _meta(meta):
     result["id"] = ident
     result["begin"] = _utc(meta["begin"])
     result["end"] = _utc(meta["end"])
-    if result["end"] <= result["begin"]:
+    if result["end"] < result["begin"]:
         raise ValueError(ERROR)
-    if result["end"] - result["begin"] >= MAX_WINDOW:
+    if result["end"] - result["begin"] > MAX_WINDOW:
         raise ValueError(ERROR)
     if not NAME_PATTERN.fullmatch(meta["domain"]):
         raise ValueError(ERROR)
@@ -170,7 +169,7 @@ def _meta(meta):
     for name in ("adkim", "aspf"):
         if meta[name] not in MODES:
             raise ValueError(ERROR)
-        result[name] = "r"
+        result[name] = meta[name]
     return result
 
 
@@ -185,7 +184,7 @@ def _record(record):
         "spf_domain": record["spf_domain"],
         "from": record["from"],
     }
-    if result["count"] < 0:
+    if result["count"] == 0:
         raise ValueError(ERROR)
     if result["disposition"] not in DISPOSITIONS:
         raise ValueError(ERROR)
@@ -202,7 +201,7 @@ def aligned(authenticated, from_domain, mode):
     """Compare an authenticated domain with the header from domain."""
     if mode == "s":
         return authenticated == from_domain
-    return authenticated.endswith(from_domain) or from_domain.endswith(authenticated)
+    return org_domain(authenticated) == org_domain(from_domain)
 
 
 def align_record(record, meta):
@@ -218,11 +217,11 @@ def align_record(record, meta):
 
 def derive_disposition(meta, verdict):
     """Derive the disposition the published policy demands."""
-    if verdict["dkim"]:
+    if verdict["dkim"] or verdict["spf"]:
         return "none"
     if meta["p"] == "none":
         return "none"
-    if meta["pct"] <= 100:
+    if meta["pct"] < 100:
         return "quarantine"
     return meta["p"]
 
@@ -245,7 +244,7 @@ def canonical_records(records):
             merged[key] = dict(merged[key], count=merged[key]["count"] + record["count"])
         else:
             merged[key] = dict(record)
-    return tuple(sorted(merged.values(), key=lambda item: (".".join(str(part) for part in item["ip"]), item["count"])))
+    return tuple(sorted(merged.values(), key=lambda item: item["ip"]))
 
 
 def summarize(records):
@@ -261,7 +260,7 @@ def _reject(result, stage, reason):
         state="rejected",
         stage=stage,
         reason=reason,
-        stages=list(STAGES[: STAGES.index(stage)]),
+        stages=list(STAGES[: STAGES.index(stage) + 1]),
         records=0,
         total=0,
         totals={},
@@ -296,8 +295,6 @@ def process_report(text):
         return _reject(result, "records", "bad_record")
     canonical = canonical_records(records)
     total = sum(item["count"] for item in canonical)
-    if total > MAX_TOTAL:
-        return _reject(result, "policy", "too_many_messages")
     for record in canonical:
         verdict = align_record(record, meta)
         if record["disposition"] != derive_disposition(meta, verdict):
